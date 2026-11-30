@@ -38,6 +38,16 @@ Compose exposes these on the compose network only. It does not publish them on t
 
 mcp-flow uses **8787**. Roster CORE listens on **8790** inside and outside the container.
 
+## Reverse proxy
+
+Login lockout and the auth rate limit share one bucket per client IP (8 failures for 15 minutes, 30 requests for 10 minutes). CORE keys that bucket on the socket peer unless proxy trust is set. Behind a reverse proxy or CDN the peer is the proxy, so the bucket is global: one client's failures lock every login, and the rate limit covers login, access, setup, and Slack for everyone.
+
+Set `ROSTER_TRUSTED_PROXIES` to the proxy's address, the socket peer CORE sees, not the visitor. Several proxies are comma-separated (`203.0.113.10, 198.51.100.20`). An IPv4-mapped peer (`::ffff:203.0.113.10`) matches the listed IPv4 address. Prefer this over the blanket flag.
+
+Set `ROSTER_TRUST_PROXY=1` only when every socket peer is the proxy. That flag trusts `CF-Connecting-IP` and `X-Forwarded-For` from any peer. A client that can connect directly can spoof those headers and pick its own bucket.
+
+`docker-compose.yml` and `docker-compose.dokploy.yml` pass both names through from the shell or `.env`. Empty means unset. Put the value in `.env` or the platform environment, not in the compose file. If neither variable is set, CORE prints one warning at boot and still starts. The limiter keeps using the socket peer. If trust is on and neither header is present, the key stays the proxy peer and the bucket stays global. `CF-Connecting-IP` wins over `X-Forwarded-For`.
+
 ## Contributor path (host Node)
 
 ```bash

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { chargeAuthRate, authGuardKind, authGuardLimits, clearAuthFailures, recordAuthFailure, resetAuthGuard } from "./auth-guard.mjs";
-import { clientIp } from "./client-ip.mjs";
+import { clientIp, proxyTrustWarning, resetProxyTrustWarning, warnProxyTrustOnce } from "./client-ip.mjs";
 import { allowOrigin, corsHeaders } from "./cors.mjs";
 import { bootCore } from "./test-helpers.mjs";
 
@@ -73,6 +74,123 @@ test("client IP ignores forwarded headers unless the peer is trusted", () => {
   );
 });
 
+test("a listed proxy peer prefers CF-Connecting-IP and splits limiter buckets", () => {
+  resetAuthGuard();
+  const trust = { ROSTER_TRUSTED_PROXIES: "::ffff:198.51.100.20, 203.0.113.10" };
+  const limits = {
+    ROSTER_AUTH_RATE_MAX: "1",
+    ROSTER_AUTH_RATE_WINDOW_MS: "60000",
+    ROSTER_AUTH_LOCKOUT_AFTER: "100",
+    ROSTER_AUTH_LOCKOUT_MS: "60000",
+  };
+  const viaProxy = (cf, xff = "198.51.100.50") =>
+    clientIp(
+      req({
+        remote: "::ffff:203.0.113.10",
+        headers: { "cf-connecting-ip": cf, "x-forwarded-for": xff },
+      }),
+      trust,
+    );
+  const first = viaProxy("203.0.113.50", "198.51.100.50, 203.0.113.10");
+  const second = viaProxy("203.0.113.51", "198.51.100.51");
+  assert.equal(first, "203.0.113.50");
+  assert.equal(second, "203.0.113.51");
+  assert.equal(chargeAuthRate(first, 10_000, limits), null);
+  assert.equal(chargeAuthRate(first, 10_100, limits).reason, "rate");
+  assert.equal(chargeAuthRate(second, 10_100, limits), null);
+
+  const otherProxy = clientIp(
+    req({
+      remote: "198.51.100.20",
+      headers: { "cf-connecting-ip": "203.0.113.60", "x-forwarded-for": "198.51.100.60" },
+    }),
+    trust,
+  );
+  assert.equal(otherProxy, "203.0.113.60");
+  assert.equal(chargeAuthRate(otherProxy, 10_100, limits), null);
+
+  const mappedList = clientIp(
+    req({
+      remote: "203.0.113.10",
+      headers: { "cf-connecting-ip": "::ffff:203.0.113.70", "x-forwarded-for": "198.51.100.70" },
+    }),
+    { ROSTER_TRUSTED_PROXIES: "::ffff:203.0.113.10" },
+  );
+  assert.equal(mappedList, "203.0.113.70");
+
+  const xffOnly = clientIp(
+    req({
+      remote: "::ffff:203.0.113.10",
+      headers: { "x-forwarded-for": "198.51.100.80, 203.0.113.10" },
+    }),
+    trust,
+  );
+  assert.equal(xffOnly, "198.51.100.80");
+  resetAuthGuard();
+});
+
+test("an untrusted peer cannot spoof forwarded headers into another limiter bucket", () => {
+  resetAuthGuard();
+  const trust = { ROSTER_TRUSTED_PROXIES: "203.0.113.10" };
+  const limits = {
+    ROSTER_AUTH_RATE_MAX: "1",
+    ROSTER_AUTH_RATE_WINDOW_MS: "60000",
+    ROSTER_AUTH_LOCKOUT_AFTER: "100",
+    ROSTER_AUTH_LOCKOUT_MS: "60000",
+  };
+  const spoof = (cf) =>
+    clientIp(
+      req({
+        remote: "::ffff:198.51.100.8",
+        headers: { "cf-connecting-ip": cf, "x-forwarded-for": "203.0.113.50" },
+      }),
+      trust,
+    );
+  assert.equal(spoof("203.0.113.50"), "198.51.100.8");
+  assert.equal(spoof("203.0.113.51"), "198.51.100.8");
+  assert.equal(clientIp(req({ remote: "198.51.100.8", headers: { "cf-connecting-ip": "203.0.113.50" } }), {}), "198.51.100.8");
+  assert.equal(chargeAuthRate("198.51.100.8", 20_000, limits), null);
+  assert.equal(chargeAuthRate(spoof("203.0.113.99"), 20_100, limits).reason, "rate");
+  assert.equal(chargeAuthRate("203.0.113.50", 20_100, limits), null);
+  resetAuthGuard();
+});
+
+test("unset proxy trust warns once and does not block when the logger throws", () => {
+  resetProxyTrustWarning();
+  const logs = [];
+  const message = warnProxyTrustOnce({}, (line) => logs.push(line));
+  assert.match(message, /reverse proxy/i);
+  assert.match(message, /global/i);
+  assert.match(message, /ROSTER_TRUSTED_PROXIES/);
+  assert.match(message, /ROSTER_TRUST_PROXY/);
+  assert.equal(logs.length, 1);
+  assert.equal(warnProxyTrustOnce({}, (line) => logs.push(line)), "");
+  assert.equal(logs.length, 1);
+
+  resetProxyTrustWarning();
+  assert.equal(proxyTrustWarning({ ROSTER_TRUSTED_PROXIES: "203.0.113.10, 198.51.100.20" }), "");
+  assert.equal(proxyTrustWarning({ ROSTER_TRUST_PROXY: "1" }), "");
+  assert.equal(proxyTrustWarning({ ROSTER_TRUST_PROXY: "true" }), "");
+  assert.match(proxyTrustWarning({}), /global/i);
+  assert.match(proxyTrustWarning({ ROSTER_TRUST_PROXY: "0", ROSTER_TRUSTED_PROXIES: " , " }), /global/i);
+  assert.doesNotThrow(() =>
+    warnProxyTrustOnce({}, () => {
+      throw new Error("logger down");
+    }),
+  );
+  resetProxyTrustWarning();
+});
+
+test("compose files pass proxy trust env through with empty defaults", () => {
+  for (const name of ["docker-compose.yml", "docker-compose.dokploy.yml"]) {
+    const text = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+    const proxy = text.match(/ROSTER_TRUST_PROXY:\s*\$\{ROSTER_TRUST_PROXY:-\}/g) || [];
+    const peers = text.match(/ROSTER_TRUSTED_PROXIES:\s*\$\{ROSTER_TRUSTED_PROXIES:-\}/g) || [];
+    assert.equal(proxy.length, 1, name);
+    assert.equal(peers.length, 1, name);
+  }
+});
+
 test("CORS allowlist defaults to same-origin and never reflects a wildcard", () => {
   const same = req({ origin: "https://app.example", host: "app.example" });
   assert.equal(allowOrigin(same, {}), "https://app.example");
@@ -83,6 +201,63 @@ test("CORS allowlist defaults to same-origin and never reflects a wildcard", () 
   assert.equal(allowOrigin(req({ origin: "https://app.example.evil", host: "api.example" }), listed), "");
   const headers = corsHeaders(req({ origin: "*", host: "app.example" }), { "access-control-allow-origin": "*" }, {});
   assert.equal(headers["access-control-allow-origin"], undefined);
+});
+
+test("live auth limiter ignores spoofed forwarded headers from an untrusted peer", async () => {
+  const core = await bootCore({
+    ROSTER_AUTH_RATE_MAX: "2",
+    ROSTER_AUTH_LOCKOUT_AFTER: "100",
+    ROSTER_TRUST_PROXY: "",
+    ROSTER_TRUSTED_PROXIES: "",
+    NODE_ENV: "production",
+    ENVIRONMENT: "production",
+  });
+  const login = (cf) =>
+    fetch(`${core.base}/api/v1/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "cf-connecting-ip": cf,
+        "x-forwarded-for": cf,
+      },
+      body: JSON.stringify({ email: "nobody@example.com", password: "not-the-password" }),
+    });
+  try {
+    assert.equal((await login("203.0.113.50")).status, 401);
+    assert.equal((await login("203.0.113.51")).status, 401);
+    assert.equal((await login("198.51.100.50")).status, 429);
+  } finally {
+    await core.stop();
+  }
+});
+
+test("live auth limiter keys on CF-Connecting-IP when proxy trust is on", async () => {
+  // The harness client is the only socket peer, so the blanket flag stands in for a listed proxy.
+  // ROSTER_TRUSTED_PROXIES, including comma lists and ::ffff: peers, is covered above.
+  const core = await bootCore({
+    ROSTER_AUTH_RATE_MAX: "1",
+    ROSTER_AUTH_LOCKOUT_AFTER: "100",
+    ROSTER_TRUST_PROXY: "1",
+    NODE_ENV: "production",
+    ENVIRONMENT: "production",
+  });
+  const login = (cf, xff) =>
+    fetch(`${core.base}/api/v1/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "cf-connecting-ip": cf,
+        "x-forwarded-for": xff,
+      },
+      body: JSON.stringify({ email: "nobody@example.com", password: "not-the-password" }),
+    });
+  try {
+    assert.equal((await login("203.0.113.50", "198.51.100.50")).status, 401);
+    assert.equal((await login("203.0.113.50", "198.51.100.51")).status, 429);
+    assert.equal((await login("203.0.113.51", "198.51.100.50")).status, 401);
+  } finally {
+    await core.stop();
+  }
 });
 
 test("login lockout returns 429 with Retry-After and CORS stays on the allowlist", async () => {

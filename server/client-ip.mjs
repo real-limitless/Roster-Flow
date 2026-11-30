@@ -1,7 +1,7 @@
 /** Client address for limits and audit logs. Forwarded headers count only from a trusted proxy. */
 
 function envFlag(name, env) {
-  const v = String(env[name] || "").trim();
+  const v = String(env?.[name] || "").trim();
   return v === "1" || /^true$/i.test(v);
 }
 
@@ -18,13 +18,16 @@ function header(req, name) {
   return String(raw || "");
 }
 
-function trusted(remote, env) {
-  if (envFlag("ROSTER_TRUST_PROXY", env)) return true;
-  const list = String(env.ROSTER_TRUSTED_PROXIES || "")
+function trustedProxyList(env) {
+  return String(env?.ROSTER_TRUSTED_PROXIES || "")
     .split(",")
     .map((item) => normalizeIp(item))
     .filter(Boolean);
-  return list.includes(remote);
+}
+
+function trusted(remote, env) {
+  if (envFlag("ROSTER_TRUST_PROXY", env)) return true;
+  return trustedProxyList(env).includes(remote);
 }
 
 function firstForwarded(req) {
@@ -41,4 +44,39 @@ export function clientIp(req, env = process.env) {
     if (forwarded) return forwarded;
   }
   return remote || "unknown";
+}
+
+const PROXY_TRUST_WARNING =
+  "ROSTER_TRUSTED_PROXIES and ROSTER_TRUST_PROXY are unset. Behind a reverse proxy the auth limiter is one global bucket. Set ROSTER_TRUSTED_PROXIES to the proxy address, or set ROSTER_TRUST_PROXY=1 only when every socket peer is the proxy.";
+
+let proxyTrustWarned = false;
+
+/** Empty when forwarded headers can apply. Otherwise the boot warning text. */
+export function proxyTrustWarning(env = process.env) {
+  if (envFlag("ROSTER_TRUST_PROXY", env)) return "";
+  if (trustedProxyList(env).length) return "";
+  return PROXY_TRUST_WARNING;
+}
+
+/** Print the proxy-trust warning at most once. A thrown logger does not escape. */
+export function warnProxyTrustOnce(env = process.env, log = console.warn) {
+  if (proxyTrustWarned) return "";
+  let message = "";
+  try {
+    message = proxyTrustWarning(env);
+  } catch {
+    return "";
+  }
+  if (!message) return "";
+  proxyTrustWarned = true;
+  try {
+    log(message);
+  } catch {
+    /* a broken logger must not block boot */
+  }
+  return message;
+}
+
+export function resetProxyTrustWarning() {
+  proxyTrustWarned = false;
 }

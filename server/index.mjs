@@ -22,7 +22,7 @@ import { addFirstUser, changePassword, DEMO_TOKEN, loginUser, parseBearer, publi
 import { allowAuthGuardReset, allowStateReset, demoMode, demoResetMs, isLocalOrDev } from "./flags.mjs";
 import { chargeAuthRate, authGuardKind, clearAuthFailures, recordAuthFailure, resetAuthGuard } from "./auth-guard.mjs";
 import { corsHeaders } from "./cors.mjs";
-import { clientIp } from "./client-ip.mjs";
+import { clientIp, warnProxyTrustOnce } from "./client-ip.mjs";
 import { createApiToken, isApiToken, listApiTokens, resolveApiToken, revokeApiToken, seedApiTokenFromEnv, tokenAllows } from "./tokens.mjs";
 import { requireBootstrapToken, seedOwnerFromEnv, setupClosed } from "./bootstrap.mjs";
 import { completeSetup, markHarnessStep, markInstallSeen, publicSetupStatus, publicState, setupStatus, startOver } from "./setup.mjs";
@@ -258,6 +258,11 @@ try {
   process.exit(1);
 }
 for (const warning of callbackAllowlistWarnings()) console.warn(warning);
+try {
+  warnProxyTrustOnce();
+} catch {
+  /* proxy-trust warning must not block boot */
+}
 
 try {
   const seeded = await seedOwnerFromEnv(getState());

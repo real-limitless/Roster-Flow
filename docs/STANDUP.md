@@ -63,6 +63,8 @@ ROSTER_API_PORT=8800 ROSTER_WEB_PORT=5180 docker compose up --build
 | `ROSTER_CALLBACK_SECRET` | generated | HMAC key for job callback signatures. At least 32 bytes. Each instance needs its own value. Unset: CORE generates one and an owner or admin can read it at `GET /api/v1/jobs/callback-secret`. Set: that value is used and rotate is disabled. |
 | `ROSTER_CALLBACK_GRACE_MS` | `600000` | How long the previous callback secret is still accepted after rotate (10 minutes). Values above 24 hours are clamped to 24 hours. CORE always signs with the new secret. A second rotate drops the secret from before the first rotate immediately. |
 | `ROSTER_CALLBACK_DNS_TIMEOUT_MS` | `5000` | DNS lookup timeout for a job `callbackUrl`. Maximum 30000; larger values are clamped. Hostnames are resolved at delivery. IP literals are rejected at create. A lookup timeout is stored as `dns_failed` and counts toward the `host:port` cooldown. |
+| `ROSTER_TRUSTED_PROXIES` | unset | Comma-separated socket peers allowed to supply `CF-Connecting-IP` (preferred) or `X-Forwarded-For`. Behind a reverse proxy or CDN, set this to the proxy address CORE sees, not the visitor. An IPv4-mapped peer (`::ffff:`) matches the listed IPv4 address. |
+| `ROSTER_TRUST_PROXY` | unset | `1` or `true` trusts those headers from every socket peer. Set it only when every peer is the proxy. A direct client can otherwise spoof the headers and choose its own auth-limiter bucket. |
 | `ROSTER_HARNESS_AUTOSTART` | `auto` | `auto` (start serves once an owner exists and a provider is configured), `1` (start once an owner exists, provider or not), or `0` (never). See [Harness autostart](#harness-autostart). |
 | `ROSTER_PROVIDER_ID` | unset | Provider id to seed, for example `featherless`. |
 | `ROSTER_PROVIDER_NAME` | the id | Display name. |
@@ -77,6 +79,14 @@ ROSTER_API_PORT=8800 ROSTER_WEB_PORT=5180 docker compose up --build
 
 `ROSTER_OWNER_*`, `ROSTER_BOOTSTRAP_TOKEN`, and `ROSTER_API_TOKEN` / `ROSTER_API_TOKEN_SCOPES` are applied on boot. See [Headless bootstrap](#headless-bootstrap-no-setup-screen) below.
 
+### Reverse proxy
+
+Login, access, setup, and Slack share one in-memory limiter bucket per client IP. Defaults are 30 requests per 10 minutes and a lockout after 8 failures for 15 minutes. CORE uses the socket peer unless `ROSTER_TRUSTED_PROXIES` lists that peer, or `ROSTER_TRUST_PROXY` is `1` or `true`. Behind a reverse proxy the peer is the proxy, so an unset trust setting makes the bucket global.
+
+Prefer `ROSTER_TRUSTED_PROXIES`. Example: `203.0.113.10`, or `203.0.113.10, 198.51.100.20` for more than one proxy. `ROSTER_TRUST_PROXY=1` is only for a deployment where every socket peer is the proxy. Trusting every peer lets a direct client spoof `CF-Connecting-IP` or `X-Forwarded-For` and pick its own bucket.
+
+Both compose files pass the two names through from the shell or `.env`. Empty means unset. Do not put a real proxy address in the compose file. When neither variable is set, CORE prints one warning at boot and still starts. If trust is on and neither header arrives, the key stays the proxy peer and the bucket stays global. `CF-Connecting-IP` is used before `X-Forwarded-For`.
+
 ### Dokploy
 
 ```bash
@@ -84,6 +94,8 @@ docker compose -f docker-compose.dokploy.yml up --build
 ```
 
 The file joins the external network `dokploy-network` and registers aliases `roster-flow` and `roster`. It exposes 8790 and 5175 and does not publish them on the host. wiki-flow should call Roster at `http://roster-flow:8790` (or whatever `ROSTER_API_PORT` is). `ROSTER_PUBLIC_URL` defaults to `http://127.0.0.1:8790` on this file because CORE serves the UI on the API port; override it with the public hostname.
+
+Public traffic reaches this service through the reverse proxy. Set `ROSTER_TRUSTED_PROXIES` to that proxy's socket address (see [Reverse proxy](#reverse-proxy)). Other containers on the proxy network can also open a connection, so do not set `ROSTER_TRUST_PROXY=1` here unless every peer really is the proxy. The compose file passes both names through with empty defaults. A value set only in the platform, without those lines, never reaches the process.
 
 `roster-setup` is a one-shot that runs `scripts/setup-wiki-team.mjs` after CORE is healthy. It uses `ROSTER_API_TOKEN` (needs `write`) against `http://roster-flow:$ROSTER_API_PORT`. Set the same token on the app service so boot registers it, and set `ROSTER_OWNER_*` so an owner exists before the one-shot runs. If `ROSTER_API_TOKEN` is unset, the one-shot skips. `WIKI_MODEL` and `WIKI_PROJECT_ID` are optional (`deepseek-ai/DeepSeek-V4.1-Flash`, `wiki-flow-docs`). The provider models list always includes that model plus Qwen2.5-Coder-32B. Its provider write lands in `/data/opencode/opencode.json`; CORE restarts any running OpenCode serve so the provider is live, and `GET /api/v1/health` lists it under `loadedProviders`.
 
