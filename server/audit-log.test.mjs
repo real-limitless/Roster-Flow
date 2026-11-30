@@ -92,10 +92,15 @@ test("request ids are per request and forwarded headers need a trusted peer", ()
   const generated = requestIdFrom({ headers: { "x-request-id": "Bearer secret" } });
   assert.match(generated, /^[a-f0-9]{16}$/);
   assert.equal(requestIdFrom({ headers: { "x-request-id": "req-12345678" } }), "req-12345678");
-  const headers = { "cf-connecting-ip": "client-cf", "x-forwarded-for": "client-xff" };
-  const peer = { headers, socket: { remoteAddress: "peer-a" } };
-  assert.equal(clientIp(peer, {}), "peer-a");
-  assert.equal(clientIp(peer, { ROSTER_TRUST_PROXY: "1" }), "client-cf");
+  const headers = { "cf-connecting-ip": "203.0.113.50", "x-forwarded-for": "198.51.100.50" };
+  const peer = { headers, socket: { remoteAddress: "198.51.100.8" } };
+  assert.equal(clientIp(peer, {}), "198.51.100.8");
+  assert.equal(clientIp(peer, { ROSTER_TRUST_PROXY: "1" }), "203.0.113.50");
+  const bogus = {
+    headers: { "cf-connecting-ip": "client-cf", "x-forwarded-for": "client-xff" },
+    socket: { remoteAddress: "peer-a" },
+  };
+  assert.equal(clientIp(bogus, { ROSTER_TRUST_PROXY: "1" }), "peer-a");
 });
 
 test("status classification logs auth failure, denial, and rate limits once", () => {

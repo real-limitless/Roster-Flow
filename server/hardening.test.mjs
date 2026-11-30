@@ -64,13 +64,23 @@ test("rate limit and lockout share one bucket per IP", () => {
 });
 
 test("client IP ignores forwarded headers unless the peer is trusted", () => {
-  const headers = { "cf-connecting-ip": "client-cf", "x-forwarded-for": "client-xff, peer-b" };
-  const peer = req({ remote: "peer-a", headers });
-  assert.equal(clientIp(peer, {}), "peer-a");
-  assert.equal(clientIp(peer, { ROSTER_TRUST_PROXY: "1" }), "client-cf");
+  const headers = { "cf-connecting-ip": "203.0.113.50", "x-forwarded-for": "198.51.100.40, 198.51.100.41" };
+  const peer = req({ remote: "198.51.100.8", headers });
+  assert.equal(clientIp(peer, {}), "198.51.100.8");
+  assert.equal(clientIp(peer, { ROSTER_TRUST_PROXY: "1" }), "203.0.113.50");
   assert.equal(
-    clientIp(req({ remote: "::ffff:peer-a", headers: { "x-forwarded-for": "client-xff" } }), { ROSTER_TRUSTED_PROXIES: "peer-a" }),
-    "client-xff",
+    clientIp(
+      req({ remote: "::ffff:203.0.113.10", headers: { "x-forwarded-for": "203.0.113.40, 198.51.100.40" } }),
+      { ROSTER_TRUSTED_PROXIES: "::ffff:203.0.113.10" },
+    ),
+    "198.51.100.40",
+  );
+  assert.equal(
+    clientIp(
+      req({ remote: "198.51.100.8", headers: { "cf-connecting-ip": "client-cf", "x-forwarded-for": "client-xff" } }),
+      { ROSTER_TRUST_PROXY: "1" },
+    ),
+    "198.51.100.8",
   );
 });
 
@@ -121,12 +131,155 @@ test("a listed proxy peer prefers CF-Connecting-IP and splits limiter buckets", 
   const xffOnly = clientIp(
     req({
       remote: "::ffff:203.0.113.10",
-      headers: { "x-forwarded-for": "198.51.100.80, 203.0.113.10" },
+      headers: { "x-forwarded-for": "203.0.113.99, 198.51.100.80, 203.0.113.10" },
     }),
     trust,
   );
   assert.equal(xffOnly, "198.51.100.80");
   resetAuthGuard();
+});
+
+test("X-Forwarded-For uses the rightmost untrusted hop, so a spoofed first entry still locks out", () => {
+  resetAuthGuard();
+  const trust = { ROSTER_TRUSTED_PROXIES: "203.0.113.10" };
+  const limits = {
+    ROSTER_AUTH_RATE_MAX: "100",
+    ROSTER_AUTH_RATE_WINDOW_MS: "600000",
+    ROSTER_AUTH_LOCKOUT_AFTER: "8",
+    ROSTER_AUTH_LOCKOUT_MS: "900000",
+  };
+  const real = "198.51.100.20";
+  for (let n = 1; n <= 8; n++) {
+    const spoof = `203.0.113.${20 + n}`;
+    const ip = clientIp(
+      req({
+        remote: "::ffff:203.0.113.10",
+        headers: { "x-forwarded-for": `${spoof}, ${real}` },
+      }),
+      trust,
+    );
+    assert.equal(ip, real);
+    recordAuthFailure(ip, 30_000 + n, limits);
+  }
+  assert.equal(chargeAuthRate(real, 40_000, limits).reason, "lockout");
+  const other = clientIp(
+    req({
+      remote: "203.0.113.10",
+      headers: { "x-forwarded-for": "203.0.113.99, 198.51.100.21, 203.0.113.10" },
+    }),
+    trust,
+  );
+  assert.equal(other, "198.51.100.21");
+  assert.equal(chargeAuthRate(other, 40_000, limits), null);
+  assert.equal(
+    clientIp(
+      req({
+        remote: "203.0.113.10",
+        headers: { "x-forwarded-for": "203.0.113.2, 203.0.113.3" },
+      }),
+      { ROSTER_TRUSTED_PROXIES: "203.0.113.0/24" },
+    ),
+    "203.0.113.2",
+  );
+  resetAuthGuard();
+});
+
+test("invalid forwarded header values are ignored", () => {
+  const trust = { ROSTER_TRUSTED_PROXIES: "203.0.113.10" };
+  assert.equal(
+    clientIp(
+      req({
+        remote: "203.0.113.10",
+        headers: { "cf-connecting-ip": "not-an-ip", "x-forwarded-for": "also-bad, 198.51.100.20" },
+      }),
+      trust,
+    ),
+    "198.51.100.20",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "::ffff:203.0.113.10",
+        headers: { "cf-connecting-ip": "999.1.1.1", "x-forwarded-for": "203.0.113.10/24, nope" },
+      }),
+      trust,
+    ),
+    "203.0.113.10",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "203.0.113.10",
+        headers: { "cf-connecting-ip": "::ffff:198.51.100.30", "x-forwarded-for": "203.0.113.77" },
+      }),
+      trust,
+    ),
+    "198.51.100.30",
+  );
+});
+
+test("ROSTER_TRUSTED_PROXIES matches exact addresses and CIDR ranges", () => {
+  const trust = { ROSTER_TRUSTED_PROXIES: "203.0.113.0/24, 10.0.0.0/8, 2001:db8::/32, 198.51.100.20" };
+  assert.equal(
+    clientIp(
+      req({
+        remote: "::ffff:203.0.113.50",
+        headers: { "x-forwarded-for": "198.51.100.9, 198.51.100.8" },
+      }),
+      trust,
+    ),
+    "198.51.100.8",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "10.1.2.3",
+        headers: { "cf-connecting-ip": "198.51.100.40", "x-forwarded-for": "203.0.113.40" },
+      }),
+      trust,
+    ),
+    "198.51.100.40",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "2001:0db8:0000::10",
+        headers: { "x-forwarded-for": "2001:db9::5" },
+      }),
+      trust,
+    ),
+    "2001:db9::5",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "198.51.100.20",
+        headers: { "cf-connecting-ip": "2001:0DB8:0000:0000:0000:0000:0000:0001" },
+      }),
+      trust,
+    ),
+    "2001:db8::1",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "198.51.100.8",
+        headers: { "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.8, 198.51.100.7" },
+      }),
+      trust,
+    ),
+    "198.51.100.8",
+  );
+  assert.equal(
+    clientIp(
+      req({
+        remote: "2001:db9::10",
+        headers: { "x-forwarded-for": "198.51.100.7" },
+      }),
+      trust,
+    ),
+    "2001:db9::10",
+  );
 });
 
 test("an untrusted peer cannot spoof forwarded headers into another limiter bucket", () => {
@@ -169,6 +322,8 @@ test("unset proxy trust warns once and does not block when the logger throws", (
 
   resetProxyTrustWarning();
   assert.equal(proxyTrustWarning({ ROSTER_TRUSTED_PROXIES: "203.0.113.10, 198.51.100.20" }), "");
+  assert.equal(proxyTrustWarning({ ROSTER_TRUSTED_PROXIES: "203.0.113.0/24, 2001:db8::/32" }), "");
+  assert.match(proxyTrustWarning({ ROSTER_TRUSTED_PROXIES: "not-a-proxy, 203.0.113.0/99" }), /global/i);
   assert.equal(proxyTrustWarning({ ROSTER_TRUST_PROXY: "1" }), "");
   assert.equal(proxyTrustWarning({ ROSTER_TRUST_PROXY: "true" }), "");
   assert.match(proxyTrustWarning({}), /global/i);
