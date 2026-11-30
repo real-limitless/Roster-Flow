@@ -60,6 +60,8 @@ docker compose up --build
 
 Compose exposes **5175** (`ROSTER_WEB_PORT`) and **8790** (`ROSTER_API_PORT`) on the compose network only. It does not publish them on the host. Reach Roster through the proxy, or from another container at `http://roster-flow:8790`. 8787 is mcp-flow. Host `npm run dev` / `npm run api` still bind 5175 and 8790 on the machine.
 
+Behind a reverse proxy or CDN, set `ROSTER_TRUSTED_PROXIES` to that reverse proxy's address or network CIDR (for example `203.0.113.10` or `203.0.113.0/24`). The auth limiter otherwise keys on the proxy, so lockout (8 failures / 15 minutes) and the rate limit (30 requests / 10 minutes) are global. Set `ROSTER_TRUST_PROXY=1` only when every socket peer is the proxy. `CF-Connecting-IP` is safe only when the origin accepts traffic solely through Cloudflare, or the proxy overwrites or strips the header. `X-Forwarded-For` is taken from the right, skipping trusted-proxy hops. Both compose files pass the names through with empty defaults. CORE warns once at boot when neither is set, then keeps starting. Details: [INSTALLATION.md](INSTALLATION.md).
+
 State lives in the `roster-data` volume (survives `compose down`). Provider keys stay in `.env` / the environment: they are not baked into the image. Room, chart, and bus work if OpenCode is offline; Architect needs the System harness.
 
 ## Public demo (no owner)

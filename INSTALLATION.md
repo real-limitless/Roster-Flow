@@ -38,6 +38,18 @@ Compose exposes these on the compose network only. It does not publish them on t
 
 mcp-flow uses **8787**. Roster CORE listens on **8790** inside and outside the container.
 
+## Reverse proxy
+
+Login lockout and the auth rate limit share one bucket per client IP (8 failures for 15 minutes, 30 requests for 10 minutes). CORE keys that bucket on the socket peer unless proxy trust is set. Behind a reverse proxy or CDN the peer is the proxy, so the bucket is global: one client's failures lock every login, and the rate limit covers login, access, setup, and Slack for everyone.
+
+Set `ROSTER_TRUSTED_PROXIES` to the reverse proxy's address, or to the network it comes from. Exact addresses and CIDR ranges both work, IPv4 and IPv6, comma-separated. Examples: `203.0.113.10`, `203.0.113.0/24`, `198.51.100.0/24`, `10.0.0.0/8`. An IPv4-mapped peer (`::ffff:203.0.113.10`) matches the listed IPv4 address or CIDR. When a CDN sits in front of a reverse proxy, list the reverse proxy's address or its network CIDR. Prefer that over `ROSTER_TRUST_PROXY=1`.
+
+Set `ROSTER_TRUST_PROXY=1` only when every socket peer is the proxy. That flag trusts forwarded headers from any peer. A client that can connect directly can then pick its own bucket.
+
+From a trusted peer, CORE reads `CF-Connecting-IP` first. That header is safe only when the origin accepts traffic solely through Cloudflare, or the proxy overwrites or strips `CF-Connecting-IP`. Otherwise do not rely on it: a client can set it and choose a limiter bucket. `X-Forwarded-For` is read from the right. Hops that are themselves in `ROSTER_TRUSTED_PROXIES` are skipped, and the first untrusted hop is the client. If every hop is trusted, CORE uses the leftmost. Values that are not an IPv4 or IPv6 address are ignored. If no usable header remains, the key is the socket peer.
+
+`docker-compose.yml` and `docker-compose.dokploy.yml` pass both names through from the shell or `.env`. Empty means unset. Put the value in `.env` or the platform environment, not in the compose file. If neither variable is set, CORE prints one warning at boot and still starts. The limiter keeps using the socket peer. If trust is on and neither header is present, the key stays the proxy peer and the bucket stays global.
+
 ## Contributor path (host Node)
 
 ```bash
