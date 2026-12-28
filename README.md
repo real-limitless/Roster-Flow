@@ -62,6 +62,19 @@ Compose exposes **5175** (`ROSTER_WEB_PORT`) and **8790** (`ROSTER_API_PORT`) on
 
 Behind a reverse proxy or CDN, set `ROSTER_TRUSTED_PROXIES` to that reverse proxy's address or network CIDR (for example `203.0.113.10` or `203.0.113.0/24`). The auth limiter otherwise keys on the proxy, so lockout (8 failures / 15 minutes) and the rate limit (30 requests / 10 minutes) are global. Set `ROSTER_TRUST_PROXY=1` only when every socket peer is the proxy. `CF-Connecting-IP` is safe only when the origin accepts traffic solely through Cloudflare, or the proxy overwrites or strips the header. `X-Forwarded-For` is taken from the right, skipping trusted-proxy hops. Both compose files pass the names through with empty defaults. CORE warns once at boot when neither is set, then keeps starting. Details: [INSTALLATION.md](INSTALLATION.md).
 
+## Wiki-Flow
+
+Set these in `.env` (see `.env.example`) when Roster should call a Wiki-Flow server. An empty `WIKIFLOW_URL` leaves the integration off.
+
+| Variable | Purpose |
+| --- | --- |
+| `WIKIFLOW_URL` | Base URL of the Wiki-Flow UI and API. On a compose network use `http://wiki-flow:8788`. On the host use `http://127.0.0.1:8788`. |
+| `WIKIFLOW_TOKEN` | Bearer token for the Wiki-Flow API. Roster sends it as `Authorization: Bearer`. Keep it out of git and out of logs. |
+
+`server/config.mjs` is the only reader. When `WIKIFLOW_URL` is set and `WIKIFLOW_TOKEN` is empty, CORE logs one warning that names both variables and keeps serving. Wiki-Flow tools stay off until the token is set. `WIKIFLOW_API` is a deprecated alias for `WIKIFLOW_URL` and still works; CORE warns so it can be renamed.
+
+The product UI stays on **5175** and the CORE API stays on **8790**.
+
 State lives in the `roster-data` volume (survives `compose down`). Provider keys stay in `.env` / the environment: they are not baked into the image. Room, chart, and bus work if OpenCode is offline; Architect needs the System harness.
 
 ## Public demo (no owner)
